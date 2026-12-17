@@ -3,8 +3,8 @@ import { mkdir, readFile, writeFile } from 'fs/promises';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { merge3DVariants, showtimeKey } from './berlin.js';
-import { get, parseCityList, parseCinemaPage, parseFilmPage, parsePreview } from './kinoprogramm.js';
-import { emptyRegistry, remember, findFilm, siblingIds, assignCinemas } from './ids.js';
+import { get, getAll, parseCinemas, parseShowing, parseMovie } from './cineamo.js';
+import { emptyRegistry, remember, findFilm, siblingIds, assignCinemas, normTitle } from './ids.js';
 import { enrichFilm } from './enrich.js';
 import { computeRelevance, generateFacts, normalizeCountry, countryFilterOrder } from './relevance.js';
 import { bookingUrl } from './cinemas.js';
@@ -19,6 +19,7 @@ const FEED_VERSION = 1;
 const MIN_FILMS = 25; // plausibility gates
 const MIN_CINEMAS = 40;
 const PREVIEW_DAYS = 70;
+const PROGRAMME_DAYS = 14;
 const PREV_FEED = process.env.PREV_FEED || 'https://maam783.github.io/cinema-feed/feed.json';
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -57,9 +58,15 @@ function emptyFilm(id, meta, src) {
     director: meta.director || null,
     runtime: meta.runtime || src.runtime || null,
     fsk: meta.fsk ?? src.fsk ?? null,
-    country: meta.country || null,
+    country: meta.country && meta.country !== 'Andere' ? meta.country : null,
     year: meta.year || null,
     website: meta.website || null,
+    tmdbId: meta.tmdbId || null,
+    sourceMeta: {
+      tmdbGenres: meta.tmdbGenres || null,
+      imdbId: meta.imdbId || null,
+      popularity: meta.popularity ?? null,
+    },
     showtimes: [],
   };
 }
@@ -78,67 +85,86 @@ async function main() {
     process.exit(1);
   }
 
-  // 1) Cinemas, then one page per cinema for the showtimes.
-  let houses = parseCityList(await get('/kino/berlin/'));
+  const inDays = (n) => new Date(Date.parse(now) + n * 86400000).toISOString().slice(0, 10);
+  const horizon = inDays(PREVIEW_DAYS);
+  const programmeEnd = inDays(PROGRAMME_DAYS);
+
+  // 1) Cinemas around Berlin, then the showings of each.
+  const all = await getAll('/cinemas?countryCode=DE&per_page=100', 'cinemas');
+  let houses = all ? parseCinemas(all) : [];
   if (houses.length < MIN_CINEMAS) {
     console.error(`Only ${houses.length} cinemas listed — aborting to keep previous feed.`);
     process.exit(1);
   }
   if (process.env.MAX_CINEMAS) houses = houses.slice(0, +process.env.MAX_CINEMAS);
-  log(`Cinemas: ${houses.length}. Fetching their programmes…`);
-  const listed = new Map(); // kpId -> source film with showtimes per kp cinema
+  log(`Cinemas: ${houses.length}. Fetching their showings…`);
+  const listed = new Map(); // source film id -> film with showtimes per source cinema
+  const playing = new Set(); // source cinemas that have a programme
   let cinemaFailures = 0;
   for (const h of houses) {
-    const html = await get(h.path);
-    if (!html) { cinemaFailures++; continue; }
-    for (const f of parseCinemaPage(html)) {
-      const entry = listed.get(f.kpId) || { ...f, showtimes: [] };
-      entry.showtimes.push(...f.showtimes.map((s) => ({ ...s, kpCinema: h.kpId })));
-      listed.set(f.kpId, entry);
+    const showings = await getAll(`/showings?cinemaId=${h.srcId}&per_page=100`, 'showings');
+    if (!showings) { cinemaFailures++; continue; }
+    for (const parsed of showings.map(parseShowing)) {
+      if (!parsed || parsed.showtime.date < now) continue;
+      // Running films: the next two weeks. Presales: up to the premiere horizon.
+      // Cineamo also lists single events a year ahead, which would swamp the app.
+      const isPresale = parsed.film.releaseDate > now;
+      if (parsed.showtime.date > (isPresale ? horizon : programmeEnd)) continue;
+      const entry = listed.get(parsed.film.srcId) || { ...parsed.film, showtimes: [] };
+      entry.showtimes.push({ ...parsed.showtime, srcCinema: h.srcId });
+      listed.set(parsed.film.srcId, entry);
+      playing.add(h.srcId);
     }
   }
   if (cinemaFailures > houses.length / 10) {
-    console.error(`${cinemaFailures}/${houses.length} cinema pages failed — aborting to keep previous feed.`);
+    console.error(`${cinemaFailures}/${houses.length} cinemas failed — aborting to keep previous feed.`);
     process.exit(1);
   }
-
-  // 2) Announced films (no showtimes yet) within the next weeks.
-  const horizon = new Date(Date.parse(now) + PREVIEW_DAYS * 86400000).toISOString().slice(0, 10);
-  for (const p of parsePreview(await get('/kinofilm/vorschau/'))) {
-    if (p.releaseDate < now || p.releaseDate > horizon) continue;
-    listed.set(p.kpId, { showtimes: [], ...listed.get(p.kpId), ...p });
-  }
-
-  // 3) Resolve ids; film pages only for films the registry does not know.
+  houses = houses.filter((h) => playing.has(h.srcId));
+  // 2) Resolve ids; movie details only for films the registry does not know.
   const cinemaIdMap = assignCinemas(registry, houses);
   const byId = new Map();
+  const newIds = new Map(); // title -> id, so two listings of a new film become one
   let fetched = 0;
   let filmFailures = 0;
   for (const src of listed.values()) {
     let id = findFilm(registry, src);
     let meta = id ? registry.films[id] : null;
     if (!id) {
-      const page = parseFilmPage(await get(`/kinofilm/${src.slug}`));
-      fetched++;
-      if (!page) filmFailures++;
-      id = (page && findFilm(registry, { ...page, kpId: src.kpId })) || `kp-${src.kpId}`;
-      meta = registry.films[id] || page || src;
+      let details = {};
+      if (src.movieId) {
+        const movie = await get(`/movies/${src.movieId}`);
+        fetched++;
+        if (!movie) filmFailures++;
+        details = parseMovie(movie);
+      }
+      const known = { ...details, ...Object.fromEntries(Object.entries(src).filter(([, v]) => v != null)) };
+      known.poster = src.poster || details.poster || null;
+      // Retry with director/year, then with the original title (events often use it).
+      id = findFilm(registry, known)
+        || (details.originalTitle && findFilm(registry, { ...known, title: details.originalTitle }))
+        || newIds.get(normTitle(src.title))
+        || `cm-${src.srcId}`;
+      if (id.startsWith('cm-')) newIds.set(normTitle(src.title), id);
+      meta = registry.films[id] || known;
     }
     const film = byId.get(id) || {
       ...emptyFilm(id, meta, src),
       aliasIds: [...(registry.films[id]?.aliasIds || [])],
-      kpIds: [...(registry.films[id]?.kpIds || [])],
+      srcIds: [...(registry.films[id]?.srcIds || [])],
     };
-    if (!film.kpIds.includes(src.kpId)) film.kpIds.push(src.kpId);
+    if (!film.srcIds.includes(src.srcId)) film.srcIds.push(src.srcId);
+    // What a new film brings along for enrichment (exact TMDB lookup).
+    film.tmdbId = film.tmdbId || meta.tmdbId || null;
     film.releaseDate = film.releaseDate || src.releaseDate || null;
     const seen = new Set(film.showtimes.map(showtimeKey));
-    for (const { kpCinema, ...s } of src.showtimes) {
-      const row = { cinemaId: cinemaIdMap.get(kpCinema), ...s };
+    for (const { srcCinema, ...s } of src.showtimes) {
+      const row = { cinemaId: cinemaIdMap.get(srcCinema), ...s };
       if (!seen.has(showtimeKey(row))) { seen.add(showtimeKey(row)); film.showtimes.push(row); }
     }
     byId.set(id, film);
   }
-  log(`Films: ${byId.size} listed, ${fetched} film pages fetched (${filmFailures} failed).`);
+  log(`Films: ${byId.size} listed, ${fetched} movie details fetched (${filmFailures} failed).`);
 
   // Announced premieres the new source does not list stay in the feed, so that
   // favorites on them do not vanish before they start.
@@ -146,7 +172,7 @@ async function main() {
   for (const [id, r] of Object.entries(registry.films)) {
     if (byId.has(id) || !(r.releaseDate > now && r.releaseDate <= horizon)) continue;
     if ([...byId.values()].some((f) => f.aliasIds.includes(id))) continue;
-    byId.set(id, { ...emptyFilm(id, r, {}), aliasIds: r.aliasIds || [], kpIds: r.kpIds || [] });
+    byId.set(id, { ...emptyFilm(id, r, {}), aliasIds: r.aliasIds || [], srcIds: r.srcIds || [] });
     carried++;
   }
   if (carried) log(`  kept ${carried} announced film(s) from the registry.`);
@@ -169,11 +195,11 @@ async function main() {
   // 4) Cinema registry: keep published names/coordinates for known houses.
   const cinemaMap = new Map();
   for (const h of houses) {
-    const id = cinemaIdMap.get(h.kpId);
+    const id = cinemaIdMap.get(h.srcId);
     const old = registry.cinemas[id] || {};
     cinemaMap.set(id, {
       id,
-      kpId: h.kpId,
+      srcId: h.srcId,
       name: old.name || h.name,
       district: old.district || h.district,
       address: old.address || h.address,
@@ -200,8 +226,8 @@ async function main() {
   // capped per run + time-boxed. The cache is committed back, so coverage grows over
   // runs and warm runs are instant. The feed always ships regardless of enrichment.
   const skipEnrich = process.env.SKIP_ENRICH === '1';
-  const maxEnrich = +(process.env.MAX_ENRICH_PER_RUN || 50);
-  const enrichBudgetMs = +(process.env.ENRICH_BUDGET_MS || 120000);
+  const maxEnrich = +(process.env.MAX_ENRICH_PER_RUN || 200);
+  const enrichBudgetMs = +(process.env.ENRICH_BUDGET_MS || 600000);
   const isCached = (id) => {
     const e = enrichCache[id];
     return e && e.ts && Date.now() - e.ts < 30 * 86400000;
@@ -225,8 +251,10 @@ async function main() {
   const weekAgo = new Date(Date.parse(now) - 6 * 86400000).toISOString().slice(0, 10);
   const films = rawFilms.map((f) => {
     const enr = enrichCache[f.id]?.data || {};
-    const ci = normalizeCountry(f.country);
+    const ci = normalizeCountry(f.country || enr.country);
     const cinemaIds = [...new Set(f.showtimes.map((s) => s.cinemaId))];
+    const fromSource = f.sourceMeta || {};
+    const isNewSource = f.id.startsWith('cm-');
     const film = {
       ...f,
       countryInfo: ci,
@@ -237,10 +265,14 @@ async function main() {
       budget: enr.budget || null,
       boxOffice: enr.boxOffice || null,
       basedOn: enr.basedOn || null,
-      imdbId: enr.imdbId || null,
-      popularity: enr.popularity ?? null,
+      imdbId: enr.imdbId || fromSource.imdbId || null,
+      popularity: enr.popularity ?? fromSource.popularity ?? null,
       voteCount: enr.voteCount ?? null,
-      tmdbGenres: enr.genres || null, // fallback genre classification when berlin.de has none
+      tmdbGenres: enr.genres || fromSource.tmdbGenres || null, // used when there is no genre
+      synopsis: (isNewSource && enr.synopsis) || f.synopsis,
+      director: f.director || enr.director || null,
+      cast: f.cast.length ? f.cast : enr.cast || [],
+      runtime: f.runtime || enr.runtime || null,
       ratings: enr.ratings || null,
       poster: enr.poster || f.poster, // prefer TMDB poster if present
       cinemaIds,
@@ -262,6 +294,7 @@ async function main() {
     film.isUpcoming = Boolean(film.isUpcoming);
     film.isNew = Boolean(film.isNew);
     delete film.countryInfo;
+    delete film.sourceMeta;
     return film;
   });
 
@@ -282,7 +315,7 @@ async function main() {
       version: FEED_VERSION,
       generatedAt: new Date().toISOString(),
       today: now,
-      source: 'kinoprogramm.com',
+      source: 'cineamo.com',
       filmCount: films.length,
       cinemaCount: cinemas.length,
       showtimeCount: totalShowtimes,

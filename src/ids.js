@@ -4,7 +4,7 @@
 import { strip3DTitle } from './berlin.js';
 
 // Language and year notes some listings append: "(OmU)", "(OmenglU)", "(1974)".
-const NOTE = /\s*\((?:om[a-z]*u|o[vf]|(?:19|20)\d\d|extende[dt] version)\)/gi;
+const NOTE = /\s*\((?:om[a-z]*u|o[vf]|(?:19|20)\d\d|extende[dt] version|wa\b[^)]*|best of cinema|[^)]*\bsubs?)\)/gi;
 
 export const normTitle = (s) =>
   strip3DTitle(String(s || '').replace(NOTE, ''))
@@ -15,7 +15,7 @@ export const normTitle = (s) =>
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
-const FILM_FIELDS = ['title', 'synopsis', 'poster', 'releaseDate', 'genre', 'cast', 'director', 'runtime', 'fsk', 'country', 'year', 'website'];
+const FILM_FIELDS = ['title', 'synopsis', 'poster', 'releaseDate', 'genre', 'cast', 'director', 'runtime', 'fsk', 'country', 'year', 'website', 'tmdbId', 'tmdbGenres', 'imdbId', 'popularity'];
 const CINEMA_FIELDS = ['name', 'district', 'address', 'website', 'lat', 'lon'];
 const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k] ?? null]));
 
@@ -31,25 +31,25 @@ export function remember(registry, feed, { overwrite = false } = {}) {
     registry.films[f.id] = {
       ...pick(f, FILM_FIELDS),
       aliasIds: [...new Set([...(old?.aliasIds || []), ...(f.aliasIds || [])])],
-      kpIds: [...new Set([...(old?.kpIds || []), ...(f.kpIds || [])])],
+      srcIds: [...new Set([...(old?.srcIds || []), ...(f.srcIds || [])])],
     };
   }
   for (const c of feed?.cinemas || []) {
     const old = registry.cinemas[c.id];
     if (old && !overwrite) continue;
-    registry.cinemas[c.id] = { ...pick(c, CINEMA_FIELDS), kpId: c.kpId || old?.kpId || null };
+    registry.cinemas[c.id] = { ...pick(c, CINEMA_FIELDS), srcId: c.srcId || old?.srcId || null };
   }
 }
 
 const differs = (a, b, max) => a != null && b != null && Math.abs(a - b) > max;
 
 /**
- * Feed id for a source film, or null. `film` is {kpId, title, runtime?, year?,
+ * Feed id for a source film, or null. `film` is {srcId, title, runtime?, year?,
  * director?}; director/year allow a match across differing German titles.
  */
 export function findFilm(registry, film) {
   const entries = Object.entries(registry.films);
-  const known = entries.find(([, r]) => r.kpIds?.includes(film.kpId));
+  const known = entries.find(([, r]) => r.srcIds?.includes(film.srcId));
   if (known) return known[0];
   const title = normTitle(film.title);
   const fits = ([, r]) => !differs(r.runtime, film.runtime, 20) && !differs(r.year, film.year, 1);
@@ -92,7 +92,7 @@ export function siblingIds(registry, id) {
     .map(([other]) => other);
 }
 
-const GENERIC = new Set(['kino', 'kinos', 'berlin', 'filmtheater', 'kinowelt', 'am', 'an', 'der', 'die', 'in', 'im', 'den']);
+const GENERIC = new Set(['kino', 'kinos', 'berlin', 'filmtheater', 'kinowelt', 'am', 'an', 'der', 'die', 'in', 'im', 'den', 'yorck']);
 const words = (s) => normTitle(s).split(' ').filter((w) => w && !GENERIC.has(w));
 const zipOf = (a) => (String(a ?? '').match(/\b\d{5}\b/) || [])[0] || null;
 const street = (a) => {
@@ -106,12 +106,13 @@ const metres = (a, b) =>
 function cinemaScore(old, c) {
   const a = words(old.name);
   const b = words(c.name);
-  const shared = a.filter((w) => b.includes(w)).length / (new Set([...a, ...b]).size || 1);
+  const alike = (x) => b.some((y) => x === y || (Math.min(x.length, y.length) > 6 && (x.startsWith(y) || y.startsWith(x))));
+  const shared = a.filter(alike).length / (new Set([...a, ...b]).size || 1);
   const joinedA = a.join('');
   const joinedB = b.join('');
   const sameName = joinedA && joinedA === joinedB;
   const sameStreet = old.address && street(old.address) && street(old.address) === street(c.address);
-  const close = metres(old, c) < 150;
+  const close = metres(old, c) < 250;
   const zipA = zipOf(old.address);
   const zipB = zipOf(c.address);
   // Two houses may share a name (Thalia in Berlin and in Potsdam).
@@ -126,22 +127,22 @@ export function assignCinemas(registry, cinemas) {
   const out = new Map();
   const used = new Set();
   for (const c of cinemas) {
-    const hit = Object.entries(registry.cinemas).find(([, r]) => r.kpId === c.kpId);
-    if (hit) { out.set(c.kpId, hit[0]); used.add(hit[0]); }
+    const hit = Object.entries(registry.cinemas).find(([, r]) => r.srcId === c.srcId);
+    if (hit) { out.set(c.srcId, hit[0]); used.add(hit[0]); }
   }
   const pairs = [];
   for (const c of cinemas) {
-    if (out.has(c.kpId)) continue;
+    if (out.has(c.srcId)) continue;
     for (const [id, old] of Object.entries(registry.cinemas)) {
       const score = cinemaScore(old, c);
-      if (score > 0) pairs.push({ kpId: c.kpId, id, score });
+      if (score > 0) pairs.push({ srcId: c.srcId, id, score });
     }
   }
   for (const p of pairs.sort((x, y) => y.score - x.score)) {
-    if (out.has(p.kpId) || used.has(p.id)) continue;
-    out.set(p.kpId, p.id);
+    if (out.has(p.srcId) || used.has(p.id)) continue;
+    out.set(p.srcId, p.id);
     used.add(p.id);
   }
-  for (const c of cinemas) if (!out.has(c.kpId)) out.set(c.kpId, `kp-c${c.kpId}`);
+  for (const c of cinemas) if (!out.has(c.srcId)) out.set(c.srcId, `cm-c${c.srcId}`);
   return out;
 }

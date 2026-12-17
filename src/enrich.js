@@ -53,9 +53,9 @@ async function wikidata(title, year) {
 }
 
 /** Optional TMDB lookup (richer ratings/popularity/budget/collection/poster). */
-async function tmdb(title, year, key) {
+async function tmdb(title, year, key, tmdbId) {
   if (!key) return {};
-  const s = await fetchJson(
+  const s = tmdbId ? { results: [{ id: tmdbId }] } : await fetchJson(
     `https://api.themoviedb.org/3/search/movie?api_key=${key}&language=de-DE&query=${encodeURIComponent(
       title
     )}${year ? `&year=${year}` : ''}`
@@ -63,7 +63,7 @@ async function tmdb(title, year, key) {
   const hit = s?.results?.[0];
   if (!hit) return {};
   const d = await fetchJson(
-    `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${key}&language=de-DE`
+    `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${key}&language=de-DE&append_to_response=credits`
   );
   if (!d) return {};
   return {
@@ -74,6 +74,13 @@ async function tmdb(title, year, key) {
     voteCount: typeof d.vote_count === 'number' ? d.vote_count : null,
     genres: Array.isArray(d.genres) ? d.genres.map((g) => g.name).filter(Boolean) : null,
     imdbId: d.imdb_id || null,
+    synopsis: d.overview || null,
+    runtime: d.runtime || null,
+    director: d.credits?.crew?.filter((p) => p.job === 'Director').map((p) => p.name).join(', ') || null,
+    cast: d.credits?.cast?.slice(0, 8).map((p) => p.name) || [],
+    country: d.production_countries?.[0]
+      ? new Intl.DisplayNames(['de'], { type: 'region' }).of(d.production_countries[0].iso_3166_1)
+      : null,
     poster: d.poster_path ? `https://image.tmdb.org/t/p/w500${d.poster_path}` : null,
     ratings: d.vote_average ? { audience: Math.round(d.vote_average * 10) / 10, source: 'TMDB' } : null,
     source: 'tmdb',
@@ -108,7 +115,7 @@ export async function enrichFilm(film, { cache, tmdbKey, omdbKey }) {
 
   let data = {};
   // Prefer TMDB when available (richest), else Wikidata.
-  const t = await tmdb(film.title, film.year, tmdbKey).catch(() => ({}));
+  const t = await tmdb(film.title, film.year, tmdbKey, film.tmdbId).catch(() => ({}));
   const w = Object.keys(t).length ? {} : await wikidata(film.title, film.year).catch(() => ({}));
   data = { ...w, ...t };
   // Ratings from OMDb (best critics/audience), merged on top.
