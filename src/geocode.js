@@ -2,8 +2,7 @@
 // caller (cache/cinemas.json) — a cinema's street address doesn't move, so this only ever runs
 // once per cinema. Usage policy: max 1 request/sec (enforced below — never call concurrently)
 // and a descriptive User-Agent identifying the application, not a browser UA.
-const NOMINATIM_UA =
-  'CinemaBerlinApp/1.0 (private single-user iOS app; contact: vvzyhpfpzz@privaterelay.appleid.com)';
+const NOMINATIM_UA = 'CinemaBerlinApp/1.0 (private single-user iOS app)';
 const MIN_GAP_MS = 1100; // stay safely under Nominatim's 1 req/s limit
 let _last = 0;
 

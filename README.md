@@ -1,14 +1,21 @@
 # cinema-feed
 
-Scrapes the official Berlin cinema program from [berlin.de/kino](https://www.berlin.de/kino),
-normalizes & de-duplicates it, computes a relevance score, optionally enriches via
-Wikidata / TMDB / OMDb, and publishes a static `feed.json` to GitHub Pages.
-
-Consumed by the private **Kino Berlin** iOS app. Data is public Berlin cinema info — no
-user data, no API keys in the feed. Runs free on GitHub Actions (cron 2×/day) + Pages.
+Scrapes the Berlin cinema program (plus surrounding towns) from
+[kinoprogramm.com](https://www.kinoprogramm.com), normalizes & de-duplicates it, computes a
+relevance score, optionally enriches via Wikidata / TMDB / OMDb, and publishes a static
+`feed.json` to GitHub Pages. Consumed by the private **Kino Berlin** iOS app.
 
 - Feed: `https://maam783.github.io/cinema-feed/feed.json`
-- Run locally: `npm ci && node src/index.js` (writes `site/feed.json`, warms `cache/`)
-- Optional env: `TMDB_API_KEY`, `OMDB_API_KEY` (ratings/budget/facts), `REQ_GAP_MS` (politeness)
+- Run locally: `npm ci && node src/index.js` (writes `site/feed.json`, updates `cache/`)
+- Optional env: `TMDB_API_KEY`, `OMDB_API_KEY`, `KP_GAP_MS` (spacing between requests,
+  default 8000), `PREV_FEED` (URL or file of the last published feed)
 
-See `../CLAUDE.md` in the app project for the full architecture.
+## Source rules
+One request at a time. On `429` the run waits and slows down; on `403` it aborts and the
+previous feed stays online. The source replaced berlin.de/kino in Dec 2026, which now
+refuses automated requests.
+
+## Stable ids
+The app stores favorites and hidden cinemas by id. `cache/registry.json` remembers every
+published film and cinema with its id (originally berlin.de's), so it must stay committed.
+Films and cinemas new since the switch get `kp-…` ids.
